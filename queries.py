@@ -339,32 +339,91 @@ def update_record_query(table, id_column, field_names):
 
 
 def delete_record_query(table, id_column):
-    """Build a parameterized DELETE statement for a table."""
-    return f"DELETE FROM {table} WHERE {id_column} = ?"
+    """Build a parameterized DELETE, restoring stock for cascading repair links."""
+    repair_scopes = {
+        "REPAIRS": ("", "r.REPAIR_ID = @record_id"),
+        "DEVICE": (
+            "JOIN dbo.DEVICE AS d ON d.DEVICE_ID = r.DEVICE_ID",
+            "r.DEVICE_ID = @record_id",
+        ),
+        "CUSTOMER": (
+            "JOIN dbo.DEVICE AS d ON d.DEVICE_ID = r.DEVICE_ID",
+            "d.CUSTOMER_ID = @record_id",
+        ),
+        "REPAIR_SHOP": ("", "r.REPAIR_SHOP_ID = @record_id"),
+    }
+    if table not in repair_scopes:
+        return f"DELETE FROM {table} WHERE {id_column} = ?"
+
+    repair_joins, repair_filter = repair_scopes[table]
+    delete_links = (
+        "DELETE rm FROM dbo.REPAIR_MODULE AS rm "
+        "JOIN dbo.REPAIRS AS r ON r.REPAIR_ID = rm.REPAIR_ID "
+        f"{repair_joins} WHERE {repair_filter};"
+    )
+
+    return f"""
+        DECLARE @record_id NVARCHAR(36) = ?;
+        BEGIN TRY
+            BEGIN TRANSACTION;
+            UPDATE m
+            SET m.QUANTITY = m.QUANTITY + inventory.QUANTITY_USED
+            FROM dbo.MODULE AS m
+            JOIN (
+                SELECT rm.MODULE_ID, SUM(rm.QUANTITY_USED) AS QUANTITY_USED
+                FROM dbo.REPAIR_MODULE AS rm
+                JOIN dbo.REPAIRS AS r ON r.REPAIR_ID = rm.REPAIR_ID
+                {repair_joins}
+                WHERE {repair_filter}
+                GROUP BY rm.MODULE_ID
+            ) AS inventory ON inventory.MODULE_ID = m.MODULE_ID;
+            {delete_links}
+            DELETE FROM dbo.{table} WHERE {id_column} = @record_id;
+            COMMIT TRANSACTION;
+        END TRY
+        BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+            THROW;
+        END CATCH;
+    """
 
 
 def available_modules_query(junction_table, entity_column):
     """Fetch modules NOT yet linked in a junction table (SUPPLIER_MODULE / REPAIR_MODULE)."""
+    stock_column = ", m.QUANTITY AS stock" if junction_table == "REPAIR_MODULE" else ""
+    stock_filter = "AND m.QUANTITY > 0" if junction_table == "REPAIR_MODULE" else ""
+    stock_label = (
+        " + ' (Stock: ' + CONVERT(varchar(12), m.QUANTITY) + ')'"
+        if junction_table == "REPAIR_MODULE"
+        else ""
+    )
     return f"""
-        SELECT m.MODULE_ID AS value,
-               CONCAT(m.NAME, ' - ', m.MODULE_NUMBER, ' (', LEFT(m.MODULE_ID, 8), ')')
-                   AS label
+        SELECT m.MODULE_ID AS value{stock_column},
+               CONCAT(m.NAME, ' - ', m.MODULE_NUMBER, ' (', LEFT(m.MODULE_ID, 8), ')'
+                      {stock_label}) AS label
         FROM MODULE AS m
         WHERE NOT EXISTS (
             SELECT 1 FROM {junction_table} AS j
             WHERE j.{entity_column} = ?
               AND j.MODULE_ID = m.MODULE_ID
         )
+        {stock_filter}
         ORDER BY m.NAME
     """
 
 
 def associated_modules_query(junction_table, entity_column):
     """Fetch modules ALREADY linked in a junction table (SUPPLIER_MODULE / REPAIR_MODULE)."""
+    used_column = ", j.QUANTITY_USED AS quantity_used" if junction_table == "REPAIR_MODULE" else ""
+    used_label = (
+        " + ' (Used: ' + CONVERT(varchar(12), j.QUANTITY_USED) + ')'"
+        if junction_table == "REPAIR_MODULE"
+        else ""
+    )
     return f"""
-        SELECT m.MODULE_ID AS value,
-               CONCAT(m.NAME, ' - ', m.MODULE_NUMBER, ' (', LEFT(m.MODULE_ID, 8), ')')
-                   AS label
+        SELECT m.MODULE_ID AS value{used_column},
+               CONCAT(m.NAME, ' - ', m.MODULE_NUMBER, ' (', LEFT(m.MODULE_ID, 8), ')'
+                      {used_label}) AS label
         FROM MODULE AS m
         JOIN {junction_table} AS j ON j.MODULE_ID = m.MODULE_ID
         WHERE j.{entity_column} = ?
@@ -373,14 +432,51 @@ def associated_modules_query(junction_table, entity_column):
 
 
 def insert_relationship_query(junction_table, entity_column):
-    """Build a parameterized INSERT for a junction table."""
+    """Build a parameterized INSERT, deducting stock for repair-module links."""
+    if junction_table == "REPAIR_MODULE":
+        return f"""
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                UPDATE dbo.MODULE WITH (UPDLOCK)
+                SET QUANTITY = QUANTITY - ?
+                WHERE MODULE_ID = ? AND QUANTITY >= ?;
+                IF @@ROWCOUNT = 0
+                    THROW 50001, 'Insufficient module stock.', 1;
+                INSERT INTO dbo.REPAIR_MODULE
+                    ({entity_column}, MODULE_ID, QUANTITY_USED)
+                VALUES (?, ?, ?);
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+                THROW;
+            END CATCH;
+        """
     return (
         f"INSERT INTO {junction_table} ({entity_column}, MODULE_ID) VALUES (?, ?)"
     )
 
 
 def delete_relationship_query(junction_table, entity_column):
-    """Build a parameterized DELETE for a junction table."""
+    """Build a parameterized DELETE, restoring stock for repair-module links."""
+    if junction_table == "REPAIR_MODULE":
+        return f"""
+            BEGIN TRY
+                BEGIN TRANSACTION;
+                UPDATE m
+                SET m.QUANTITY = m.QUANTITY + rm.QUANTITY_USED
+                FROM dbo.MODULE AS m
+                JOIN dbo.REPAIR_MODULE AS rm ON rm.MODULE_ID = m.MODULE_ID
+                WHERE rm.{entity_column} = ? AND rm.MODULE_ID = ?;
+                DELETE FROM dbo.REPAIR_MODULE
+                WHERE {entity_column} = ? AND MODULE_ID = ?;
+                COMMIT TRANSACTION;
+            END TRY
+            BEGIN CATCH
+                IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+                THROW;
+            END CATCH;
+        """
     return (
         f"DELETE FROM {junction_table} "
         f"WHERE {entity_column} = ? AND MODULE_ID = ?"

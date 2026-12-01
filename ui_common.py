@@ -10,7 +10,7 @@ import sys
 import tkinter as tk
 from tkinter import filedialog
 from tkinter import font as tkfont
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 from uuid import uuid4
 
 import database
@@ -1756,12 +1756,38 @@ def open_relationship_window(parent, config, entity_id):
                 "Selection required", "Select an available module.", parent=window
             )
             return "break"
+        item = available_items[selection[0]]
+        quantity = 1
+        if config["junction"] == "REPAIR_MODULE":
+            quantity = simpledialog.askinteger(
+                "Module quantity",
+                f"How many units of this module will the repair use? "
+                f"{item['stock']} available.",
+                parent=window,
+                minvalue=1,
+                maxvalue=int(item["stock"]),
+                initialvalue=1,
+            )
+            if quantity is None:
+                return "break"
         try:
+            parameters = (
+                (
+                    quantity,
+                    item["value"],
+                    quantity,
+                    entity_id,
+                    item["value"],
+                    quantity,
+                )
+                if config["junction"] == "REPAIR_MODULE"
+                else (entity_id, item["value"])
+            )
             database.execute(
                 queries.insert_relationship_query(
                     config["junction"], config["entity_column"]
                 ),
-                (entity_id, available_items[selection[0]]["value"]),
+                parameters,
             )
             refresh()
         except database.DatabaseError as error:
@@ -1775,9 +1801,18 @@ def open_relationship_window(parent, config, entity_id):
                 "Selection required", "Select an associated module.", parent=window
             )
             return "break"
+        item = associated_items[selection[0]]
+        confirmation = "Remove this module association?"
+        parameters = (entity_id, item["value"])
+        if config["junction"] == "REPAIR_MODULE":
+            confirmation = (
+                f"Remove this association and return {item['quantity_used']} "
+                "unit(s) to module stock?"
+            )
+            parameters = (entity_id, item["value"], entity_id, item["value"])
         if not messagebox.askyesno(
             "Confirm removal",
-            "Remove this module association?",
+            confirmation,
             parent=window,
             default="no",
         ):
@@ -1787,7 +1822,7 @@ def open_relationship_window(parent, config, entity_id):
                 queries.delete_relationship_query(
                     config["junction"], config["entity_column"]
                 ),
-                (entity_id, associated_items[selection[0]]["value"]),
+                parameters,
             )
             refresh()
         except database.DatabaseError as error:

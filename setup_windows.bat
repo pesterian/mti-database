@@ -1,4 +1,4 @@
-@echo off
+pyth@echo off
 setlocal
 cd /d "%~dp0"
 
