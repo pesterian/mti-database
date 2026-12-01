@@ -388,6 +388,75 @@ def delete_record_query(table, id_column):
     """
 
 
+REPAIR_FORM_MODULES_QUERY = """
+    SELECT m.MODULE_ID AS value,
+           CONCAT(m.NAME, ' - ', m.MODULE_NUMBER,
+                  ' (', LEFT(m.MODULE_ID, 8), ')') AS label,
+           m.QUANTITY + COALESCE(rm.QUANTITY_USED, 0) AS available_quantity,
+           rm.QUANTITY_USED AS quantity_used
+    FROM MODULE AS m
+    LEFT JOIN REPAIR_MODULE AS rm
+        ON rm.MODULE_ID = m.MODULE_ID AND rm.REPAIR_ID = ?
+    WHERE m.QUANTITY + COALESCE(rm.QUANTITY_USED, 0) > 0
+       OR rm.REPAIR_ID IS NOT NULL
+    ORDER BY m.NAME, m.MODULE_NUMBER
+"""
+
+
+def save_repair_with_modules_query(field_names, editing, module_count):
+    """Build one transaction for saving a repair and reconciling its modules."""
+    names = ", ".join(field_names)
+    if editing:
+        assignments = ", ".join(f"{name} = ?" for name in field_names)
+        save_repair = (
+            f"UPDATE dbo.REPAIRS SET {assignments} "
+            "WHERE REPAIR_ID = @repair_id;\n"
+            "IF @@ROWCOUNT = 0 "
+            "THROW 50002, 'Repair no longer exists.', 1;"
+        )
+    else:
+        value_marks = ", ".join("?" for _ in field_names)
+        save_repair = (
+            f"INSERT INTO dbo.REPAIRS (REPAIR_ID, {names}) "
+            f"VALUES (@repair_id, {value_marks});"
+        )
+
+    module_statements = []
+    for _ in range(module_count):
+        module_statements.append(
+            """
+            UPDATE dbo.MODULE WITH (UPDLOCK)
+            SET QUANTITY = QUANTITY - ?
+            WHERE MODULE_ID = ? AND QUANTITY >= ?;
+            IF @@ROWCOUNT = 0
+                THROW 50001, 'Insufficient module stock.', 1;
+            INSERT INTO dbo.REPAIR_MODULE
+                (REPAIR_ID, MODULE_ID, QUANTITY_USED)
+            VALUES (@repair_id, ?, ?);
+            """
+        )
+
+    return f"""
+        DECLARE @repair_id NVARCHAR(36) = ?;
+        BEGIN TRY
+            BEGIN TRANSACTION;
+            {save_repair}
+            UPDATE m
+            SET m.QUANTITY = m.QUANTITY + rm.QUANTITY_USED
+            FROM dbo.MODULE AS m
+            JOIN dbo.REPAIR_MODULE AS rm ON rm.MODULE_ID = m.MODULE_ID
+            WHERE rm.REPAIR_ID = @repair_id;
+            DELETE FROM dbo.REPAIR_MODULE WHERE REPAIR_ID = @repair_id;
+            {''.join(module_statements)}
+            COMMIT TRANSACTION;
+        END TRY
+        BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+            THROW;
+        END CATCH;
+    """
+
+
 def available_modules_query(junction_table, entity_column):
     """Fetch modules NOT yet linked in a junction table (SUPPLIER_MODULE / REPAIR_MODULE)."""
     stock_column = ", m.QUANTITY AS stock" if junction_table == "REPAIR_MODULE" else ""

@@ -134,10 +134,11 @@ lists the affected counts before anything is deleted.
 Supplier and repair sections include **Manage Modules**. Add/remove actions are
 saved immediately to the appropriate junction table; they do not create or
 delete the module records themselves.
-When modules are associated with a repair, the app asks how many units were
-used and deducts that quantity from stock. Removing the association restores
-those units. Deleting a repair, device, customer, or repair shop also restores
-stock for its associated repair modules.
+The repair form also lets you choose modules and quantities used; saving the
+repair deducts stock in the same transaction. The **Manage Modules** dialog
+can make the same associations later. Removing a repair-module association
+restores its units, and deleting a repair, device, customer, or repair shop
+restores stock for its associated repair modules.
 
 Repair statuses are `Received`, `In Progress`, `Waiting for Parts`, `Completed`,
 and `Cancelled`. Payment types are `Cash`, `Card`, and `Bank Transfer`; payment

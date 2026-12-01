@@ -1363,6 +1363,158 @@ def open_record_form(parent, config, on_saved, record_id=None):
     )
 
     summary_row = len(fields)
+    selected_repair_modules = {}
+    if config.get("table") == "REPAIRS":
+        try:
+            repair_module_rows = database.fetch_all(
+                queries.REPAIR_FORM_MODULES_QUERY, (record_id,)
+            )
+        except database.DatabaseError as error:
+            form.destroy()
+            messagebox.showerror("Database error", str(error), parent=parent)
+            return
+
+        modules_by_label = {}
+        selected_repair_modules = {
+            row["value"]: {
+                "label": row["label"],
+                "available": int(row["available_quantity"]),
+                "quantity": int(row["quantity_used"]),
+            }
+            for row in repair_module_rows
+            if row["quantity_used"] is not None
+        }
+        for row in repair_module_rows:
+            label = f"{row['label']}  ·  {row['available_quantity']} available"
+            modules_by_label[label] = row["value"]
+
+        module_frame = tk.Frame(
+            card,
+            bg=PALETTE["surface"],
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1,
+            padx=12,
+            pady=10,
+        )
+        module_frame.grid(
+            row=summary_row, column=0, columnspan=2, sticky="ew", pady=(8, 0)
+        )
+        ttk.Label(
+            module_frame,
+            text="Modules used",
+            style="FormLabel.TLabel",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        module_choice = ttk.Combobox(
+            module_frame,
+            values=list(modules_by_label),
+            state="readonly" if modules_by_label else "disabled",
+            width=37,
+        )
+        module_choice.grid(row=1, column=0, sticky="ew", padx=(0, 8))
+        quantity_var = tk.StringVar(value="1")
+        quantity_spinbox = ttk.Spinbox(
+            module_frame,
+            from_=1,
+            to=1,
+            textvariable=quantity_var,
+            width=6,
+        )
+        quantity_spinbox.grid(row=1, column=1, padx=(0, 8))
+        module_tree = ttk.Treeview(
+            module_frame,
+            columns=("module", "quantity"),
+            show="headings",
+            height=4,
+            selectmode="browse",
+        )
+        module_tree.heading("module", text="Selected module")
+        module_tree.heading("quantity", text="Units")
+        module_tree.column("module", width=400, anchor="w")
+        module_tree.column("quantity", width=70, anchor="center")
+        module_tree.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+
+        def refresh_repair_module_tree():
+            module_tree.delete(*module_tree.get_children())
+            for module_id, item in sorted(
+                selected_repair_modules.items(),
+                key=lambda pair: pair[1]["label"].lower(),
+            ):
+                module_tree.insert(
+                    "",
+                    "end",
+                    iid=str(module_id),
+                    values=(item["label"], item["quantity"]),
+                )
+
+        def on_module_choice(_event=None):
+            module_id = modules_by_label.get(module_choice.get())
+            if module_id is None:
+                return
+            item = next(row for row in repair_module_rows if row["value"] == module_id)
+            max_quantity = int(item["available_quantity"])
+            quantity_spinbox.configure(to=max_quantity)
+            current = selected_repair_modules.get(module_id, {}).get("quantity", 1)
+            quantity_var.set(str(min(current, max_quantity)))
+
+        def add_repair_module():
+            module_id = modules_by_label.get(module_choice.get())
+            if module_id is None:
+                messagebox.showwarning(
+                    "Module required", "Select a module to add.", parent=form
+                )
+                return
+            try:
+                quantity = int(quantity_var.get())
+            except ValueError:
+                messagebox.showwarning(
+                    "Invalid quantity", "Enter a whole number of units.", parent=form
+                )
+                return
+            module_row = next(
+                row for row in repair_module_rows if row["value"] == module_id
+            )
+            available_quantity = int(module_row["available_quantity"])
+            if quantity < 1 or quantity > available_quantity:
+                messagebox.showwarning(
+                    "Invalid quantity",
+                    f"Choose between 1 and {available_quantity} units.",
+                    parent=form,
+                )
+                return
+            selected_repair_modules[module_id] = {
+                "label": module_row["label"],
+                "available": available_quantity,
+                "quantity": quantity,
+            }
+            refresh_repair_module_tree()
+
+        def remove_repair_module():
+            selection = module_tree.selection()
+            if selection:
+                selected_repair_modules.pop(selection[0], None)
+                refresh_repair_module_tree()
+
+        ttk.Button(
+            module_frame,
+            text="Add / Update",
+            style="Small.TButton",
+            command=add_repair_module,
+        ).grid(row=1, column=2, sticky="ew")
+        ttk.Button(
+            module_frame,
+            text="Remove selected",
+            style="Small.TButton",
+            command=remove_repair_module,
+        ).grid(row=2, column=2, sticky="n", padx=(8, 0), pady=(8, 0))
+        module_choice.bind("<<ComboboxSelected>>", on_module_choice)
+        if modules_by_label:
+            module_choice.current(0)
+            on_module_choice()
+        refresh_repair_module_tree()
+        module_frame.columnconfigure(0, weight=1)
+        summary_row += 1
+
     if config.get("table") == "PAYMENT" and "REPAIR_ID" in widgets and "AMOUNT" in widgets:
         summary_var = tk.StringVar(
             value="Select a repair to view total cost, paid amount, and remaining balance."
@@ -1543,7 +1695,18 @@ def open_record_form(parent, config, on_saved, record_id=None):
                 ):
                     return
 
-            if editing:
+            if config.get("table") == "REPAIRS":
+                repair_id = record_id if editing else str(uuid4())
+                query = queries.save_repair_with_modules_query(
+                    tuple(values), editing, len(selected_repair_modules)
+                )
+                parameters = [repair_id, *values.values()]
+                for module_id, module in selected_repair_modules.items():
+                    quantity = module["quantity"]
+                    parameters.extend(
+                        (quantity, module_id, quantity, module_id, quantity)
+                    )
+            elif editing:
                 assignments = ", ".join(f"{name} = ?" for name in values)
                 parameters = tuple(values.values()) + (record_id,)
                 query = (
